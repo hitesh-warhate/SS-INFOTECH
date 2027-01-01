@@ -55,9 +55,9 @@ export async function registerUser(input: { fullName: string; email: string; con
   const existing = await db.get<{ id: string; email_verified_at: string | null }>("SELECT id, email_verified_at FROM users WHERE email = ?", [email]);
   if (existing?.email_verified_at) throw new Error("An account already exists for this email. Sign in instead.");
   if (!existing) {
-    await db.run("INSERT INTO users (id, email, full_name, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?, ?)", [randomToken(16), email, fullName, await hashPassword(input.password), role, now()]);
+    await db.run("INSERT INTO users (id, email, full_name, password_hash, role, is_discoverable, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)", [randomToken(16), email, fullName, await hashPassword(input.password), role, now()]);
   } else {
-    await db.run("UPDATE users SET full_name = ?, password_hash = ?, role = ? WHERE id = ? AND email_verified_at IS NULL", [fullName, await hashPassword(input.password), role, existing.id]);
+    await db.run("UPDATE users SET full_name = ?, password_hash = ?, role = ?, is_discoverable = 0 WHERE id = ? AND email_verified_at IS NULL", [fullName, await hashPassword(input.password), role, existing.id]);
   }
   return issueOtp(email, "verify_email");
 }
