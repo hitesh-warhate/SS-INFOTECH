@@ -6,6 +6,8 @@ const nextConfig: NextConfig = {
   // still need it for `node .next/standalone/server.js`.
   output: process.env.VERCEL ? undefined : "standalone",
   allowedDevOrigins: ["127.0.0.1", "localhost"],
+  // Retain recently visited workspaces during local multi-role testing.
+  onDemandEntries: { maxInactiveAge: 300_000, pagesBufferLength: 12 },
   poweredByHeader: false,
   serverExternalPackages: ["better-sqlite3"],
   turbopack: {
@@ -15,7 +17,7 @@ const nextConfig: NextConfig = {
     return [{
       source: "/:path*",
       headers: [
-        { key: "Content-Security-Policy", value: "default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; img-src 'self' blob: data:; object-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self';" },
+        { key: "Content-Security-Policy", value: "default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; img-src 'self' blob: data:; object-src 'none'; script-src 'self' 'unsafe-inline'" + (process.env.NODE_ENV === "development" ? " 'unsafe-eval'" : "") + "; style-src 'self' 'unsafe-inline'; connect-src 'self';" },
         { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
         { key: "X-Content-Type-Options", value: "nosniff" },
         { key: "X-Frame-Options", value: "DENY" },
