@@ -28,6 +28,13 @@ afterEach(() => {
   else process.env.DATABASE_PATH = previousDatabasePath;
 });
 
+it("keeps new candidates private until they opt in", async () => {
+  const { database, service } = await freshAuth();
+  const email = "private@example.com";
+  await service.registerUser({ fullName: "Private Candidate", email, confirmEmail: email, password: "Example-only-password-123" });
+  expect(database.db.prepare("SELECT is_discoverable FROM users WHERE email = ?").get(email)).toEqual({ is_discoverable: 0 });
+});
+
 describe("password reset", () => {
   it("changes the password, consumes the code, and invalidates every session", async () => {
     const { database, security, service } = await freshAuth();
