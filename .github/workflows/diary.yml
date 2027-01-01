@@ -1,0 +1,36 @@
+name: Internship diary
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: ss-infotech-diary
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'hitesh-warhate/SS-INFOTECH' && github.repository_id == '1519468683' && github.actor_id == '178921059' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - id: google
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77
+        with:
+          workload_identity_provider: projects/81024995630/locations/global/workloadIdentityPools/diary-pool/providers/github
+          service_account: diary-writer@ss-diary-1519468683-j7qx.iam.gserviceaccount.com
+          create_credentials_file: false
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/spreadsheets,https://www.googleapis.com/auth/drive.metadata.readonly
+      - run: node .github/diary.mjs
+        env:
+          SHEETS_TOKEN: ${{ steps.google.outputs.access_token }}
