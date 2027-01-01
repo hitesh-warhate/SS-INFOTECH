@@ -334,10 +334,15 @@ export async function getResumeForUser(user: SessionUser, resumeId: string) {
   return parseResume(resume, user, contact);
 }
 
-export async function saveResume(user: SessionUser, resumeId: string, resume: ResumeDocument, changeSummary = "Updated resume") {
+export async function prepareResume(user: SessionUser, resumeId: string, resume: ResumeDocument) {
   ensureIdentity(user, resume);
   const [existing, contact] = await Promise.all([ownedResume(user, resumeId), getProfileContact(user)]);
   const safeContent = { ...applyProfileContact(normalizeResumeDocument(resume), user, contact), id: existing.id };
+  return { existing, contact, safeContent };
+}
+
+export async function saveResume(user: SessionUser, resumeId: string, resume: ResumeDocument, changeSummary = "Updated resume") {
+  const { existing, contact, safeContent } = await prepareResume(user, resumeId, resume);
   const current = parseResume(existing, user, contact);
   if (stableJson(current) === stableJson(safeContent)) {
     return { resume: current, updatedAt: existing.updated_at, revisionCreated: false };
