@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { pasteProjectDescription } from "@/lib/project-points";
+import { ResumePdfPreview } from "./resume-pdf-preview";
 import { Icon } from "@/components/icons";
 import { analyzeResume } from "@/lib/ats";
 import type { CareerStrategy, GeneratedResumeDraft, InterviewAnswerFeedback, InterviewPrep } from "@/lib/ai/contracts";
@@ -100,6 +102,7 @@ export function ResumeStudio({ initialWorkspace, initialProfileContact, initialT
   const report = useMemo(() => analyzeResume(resume, jobDescription), [resume, jobDescription]);
   const activeResume = useMemo(() => resumes.find((item) => item.id === activeResumeId), [activeResumeId, resumes]);
   const targetJobId = activeResume?.targetJobId || (activeResume?.isMaster ? initialTargetJob?.id || "" : "");
+  const [onePage, setOnePage] = useState(true);
   const resumeSnapshot = useMemo(() => JSON.stringify(resume), [resume]);
   const scoreDelta = scoreHistory[0] ? report.overall - scoreHistory[0].overall : 0;
   const jobDescriptionLines = jobDescriptionLineCount(jobDescription);
@@ -131,9 +134,15 @@ export function ResumeStudio({ initialWorkspace, initialProfileContact, initialT
     return () => { current = false; window.clearTimeout(timeout); };
   }, [activeResumeId]);
 
+  const pendingSave = useRef(Promise.resolve());
   const saveDraft = useCallback(async () => {
     const snapshot = resume;
     const resumeId = activeResumeId;
+    // Keep writes in edit order, even when a slow autosave overlaps a manual save.
+    const previous = pendingSave.current;
+    let release!: () => void;
+    pendingSave.current = new Promise<void>((resolve) => { release = resolve; });
+    await previous;
     setSavingState("Saving…");
     try {
       window.localStorage.setItem("getresume:resume-draft:v2:" + resumeId, JSON.stringify(snapshot));
@@ -145,8 +154,9 @@ export function ResumeStudio({ initialWorkspace, initialProfileContact, initialT
       });
       const payload = await response.json() as { error?: string; resume?: ResumeDocument; updatedAt?: string; revisionCreated?: boolean };
       if (!response.ok || !payload.resume) throw new Error(payload.error || "Save failed");
-      savedSnapshot.current = JSON.stringify(payload.resume);
-      setResume(payload.resume);
+      const saved = payload.resume;
+      savedSnapshot.current = JSON.stringify(saved);
+      setResume((current) => current === snapshot ? saved : current);
       if (payload.revisionCreated) {
         setResumes((current) => current.map((item) => item.id === resumeId ? {
           ...item,
@@ -158,6 +168,8 @@ export function ResumeStudio({ initialWorkspace, initialProfileContact, initialT
       setSavingState("Saved just now");
     } catch {
       setSavingState("Saved locally — server unavailable");
+    } finally {
+      release();
     }
   }, [activeResumeId, jobDescription, loadRevisions, resume]);
 
@@ -188,6 +200,20 @@ export function ResumeStudio({ initialWorkspace, initialProfileContact, initialT
     setSavingState("Unsaved edits");
   }
 
+  function removeButton(label: string, detail: string, update: (current: ResumeDocument) => ResumeDocument) {
+    const name = [label, detail.trim()].filter(Boolean).join(" — ");
+    return (
+      <button type="button" className="resume-remove" aria-label={"Remove " + name}
+        onClick={() => {
+          if (!window.confirm("Remove " + name + " from this resume?")) return;
+          setResume(update);
+          setSavingState("Unsaved edits");
+        }}>
+        {label === "skill" ? "×" : "Remove " + label}
+      </button>
+    );
+  }
+
   function addExperience() {
     const id = clientId("experience");
     setResume((current) => ({
@@ -202,7 +228,7 @@ export function ResumeStudio({ initialWorkspace, initialProfileContact, initialT
     const id = clientId("project");
     setResume((current) => ({
       ...current,
-      projects: [...current.projects, { id, name: "New project", dates: "YYYY", link: "", description: "Describe the problem, contribution, and verified outcome.", bullets: [{ id: clientId("project-bullet"), text: "Add a confirmed result, contribution, or technical decision.", evidenceIds: [] }] }],
+      projects: [...current.projects, { id, name: "New project", dates: "YYYY", link: "", description: "", bullets: [{ id: clientId("project-bullet"), text: "Add a confirmed result, contribution, or technical decision.", evidenceIds: [] }] }],
     }));
     setSavingState("Unsaved edits");
   }
@@ -649,7 +675,7 @@ export function ResumeStudio({ initialWorkspace, initialProfileContact, initialT
     setNotice("");
     setSavingState("Preparing PDF…");
     try {
-      const response = await fetch("/api/resumes/export", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ resume }) });
+      const response = await fetch("/api/resumes/export", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ resume, onePage }) });
       if (!response.ok) {
         const payload = await response.json() as { error?: string };
         throw new Error(payload.error || "We could not export your resume.");
@@ -664,7 +690,9 @@ export function ResumeStudio({ initialWorkspace, initialProfileContact, initialT
       savedSnapshot.current = JSON.stringify(resume);
       setSavingState("Saved just now");
       void loadRevisions(activeResumeId);
-      setNotice("Your ATS-friendly PDF has downloaded.");
+      const fit = response.headers.get("X-Resume-Fit");
+      setNotice(fit === "overflow" ? "Downloaded all pages because the content could not fit legibly on one page."
+        : "Your ATS-friendly PDF has downloaded.");
     } catch (error) {
       setSavingState("Unsaved edits");
       setNotice(error instanceof Error ? error.message : "We could not export your resume.");
@@ -687,19 +715,6 @@ export function ResumeStudio({ initialWorkspace, initialProfileContact, initialT
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "We could not submit your application.");
     }
-  }
-
-  function previewSection(section: ResumeSectionId) {
-    const needsEvidence = report.missing.length > 0 && (section === "summary" || section === "experience" || section === "projects" || section === "skills");
-    const needsStructure = (section === "education" && report.parser.warnings.some((warning) => warning.code === "education-empty")) || (section === "summary" && report.parser.warnings.some((warning) => warning.code === "profile-empty"));
-    const className = needsEvidence || needsStructure ? "resume-paper__section resume-paper__section--attention" : "resume-paper__section";
-    const flag = needsEvidence ? <span className="resume-paper__ats-flag">ATS: strengthen evidence here</span> : needsStructure ? <span className="resume-paper__ats-flag">ATS: complete this section</span> : null;
-    if (section === "summary") return <section key={section} className={className}><h3>Profile</h3>{flag}<p>{resume.summary}</p></section>;
-    if (section === "experience") return <section key={section} className={className}><h3>Experience</h3>{flag}{resume.experience.map((role) => <div key={role.id} className="resume-role"><div className="resume-role__header"><div><h4>{role.role}</h4><p>{role.company} <span>·</span> {role.location}</p></div><time>{role.dates}</time></div><ul>{role.bullets.map((bullet) => <li key={bullet.id}>{bullet.text}</li>)}</ul></div>)}</section>;
-    if (section === "projects") return resume.projects.length ? <section key={section} className={className}><h3>Projects</h3>{flag}{resume.projects.map((project) => <div key={project.id} className="resume-role"><div className="resume-role__header"><div><h4>{project.name}</h4><p>{project.description}{project.link ? <> <span>·</span> {project.link}</> : null}</p></div><time>{project.dates}</time></div>{project.bullets.length ? <ul>{project.bullets.map((bullet) => <li key={bullet.id}>{bullet.text}</li>)}</ul> : null}</div>)}</section> : null;
-    if (section === "skills") return <section key={section} className={className}><h3>Skills</h3>{flag}<p>{resume.skills.join(" · ")}</p></section>;
-    if (section === "education") return <section key={section} className={className}><h3>Education</h3>{flag}{resume.education.map((item, index) => <p key={`${item.school}-${index}`}><b>{item.degree}</b><br />{item.school} · {item.dates}</p>)}</section>;
-    return resume.certifications.length ? <section key={section} className={className}><h3>Certifications</h3>{resume.certifications.map((certification) => <p key={certification.id}><b>{certification.name}</b><br />{certification.issuer}{certification.date ? ` · ${certification.date}` : ""}{certification.credentialId ? ` · ${certification.credentialId}` : ""}</p>)}</section> : null;
   }
 
   return (
@@ -752,6 +767,11 @@ export function ResumeStudio({ initialWorkspace, initialProfileContact, initialT
               </div>
               <button type="button" className="profile-contact-card__save" onClick={() => { void saveProfileContact(); }} disabled={profileState === "saving"}>{profileState === "saving" ? "Saving protected details…" : "Save verified contact details"}</button>
             </section>
+            <label className="editor-label" htmlFor="resume-length">PDF length</label>
+            <select id="resume-length" className="template-select" value={onePage ? "one" : "full"} onChange={event => setOnePage(event.target.value === "one")}>
+              <option value="one">Fit to one page</option>
+              <option value="full">Full resume</option>
+            </select>
             <label className="editor-label" htmlFor="resume-template">ATS-safe template</label>
             <select id="resume-template" className="template-select" value={resume.templateId || "clarity"} onChange={(event) => { setResume((current) => ({ ...current, templateId: event.target.value as ResumeDocument["templateId"] })); setSavingState("Unsaved edits"); }}>{resumeTemplates.map((template) => <option key={template.id} value={template.id}>{template.name} — {template.description}</option>)}</select>
             <div className="template-recommendation"><span><b>Recommended: {resumeTemplates.find((template) => template.id === templateRecommendation.templateId)?.name}</b>{templateRecommendation.reason}</span>{resume.templateId !== templateRecommendation.templateId ? <button type="button" onClick={() => { setResume((current) => ({ ...current, templateId: templateRecommendation.templateId })); setSavingState("Unsaved edits"); }}>Use recommendation</button> : null}</div>
@@ -763,11 +783,53 @@ export function ResumeStudio({ initialWorkspace, initialProfileContact, initialT
             </div>
             <label className="editor-label" htmlFor="summary">Professional summary</label>
             <textarea id="summary" className="summary-editor" value={resume.summary} onChange={(event) => updateSummary(event.target.value)} rows={8} />
-            <div className="editor-section"><div className="editor-section__heading"><span>Experience</span><button type="button" aria-label="Add experience" onClick={addExperience}><Icon name="plus" size={17} /></button></div>{resume.experience.map((role) => <div key={role.id} className="experience-editor"><button type="button" className="experience-accordion" onClick={() => setExpandedExperienceId((current) => current === role.id ? null : role.id)}><span><b>{role.role}</b><small>{role.company} · {role.dates}</small></span><Icon name="chevron-down" size={17} /></button>{expandedExperienceId === role.id ? <div className="experience-editor__fields"><label>Role<input value={role.role} onChange={(event) => updateExperience(role.id, "role", event.target.value)} /></label><label>Company<input value={role.company} onChange={(event) => updateExperience(role.id, "company", event.target.value)} /></label><label>Dates<input value={role.dates} onChange={(event) => updateExperience(role.id, "dates", event.target.value)} /></label><label>Location<input value={role.location} onChange={(event) => updateExperience(role.id, "location", event.target.value)} /></label><span className="experience-editor__bullets">Evidence bullets</span>{role.bullets.map((bullet) => <textarea key={bullet.id} value={bullet.text} rows={3} onChange={(event) => updateBullet(role.id, bullet.id, event.target.value)} />)}<button type="button" className="experience-editor__add" onClick={() => addBullet(role.id)}><Icon name="plus" size={14} /> Add evidence bullet</button></div> : null}</div>)}</div>
-            <div className="editor-section"><div className="editor-section__heading"><span>Skills & proof</span><button type="button" aria-label="Add skill" onClick={addSkill}><Icon name="plus" size={17} /></button></div><div className="skill-cloud">{resume.skills.map((skill) => <span key={skill}>{skill}</span>)}</div><div className="skill-add"><input list="skill-suggestions" value={newSkill} onChange={(event) => setNewSkill(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); addSkill(); } }} placeholder="Add a confirmed skill" maxLength={80} /><button type="button" onClick={addSkill}>Add</button></div></div>
-            <div className="editor-section"><div className="editor-section__heading"><span>Projects</span><button type="button" aria-label="Add project" onClick={addProject}><Icon name="plus" size={17} /></button></div>{resume.projects.map((project) => <div className="experience-editor" key={project.id}><div className="experience-editor__fields"><label>Project name<input value={project.name} onChange={(event) => updateProject(project.id, "name", event.target.value)} /></label><label>Dates<input value={project.dates} onChange={(event) => updateProject(project.id, "dates", event.target.value)} /></label><label>Link<input value={project.link} onChange={(event) => updateProject(project.id, "link", event.target.value)} placeholder="https://…" /></label><label>Description<input value={project.description} onChange={(event) => updateProject(project.id, "description", event.target.value)} /></label><span className="experience-editor__bullets">Verified project evidence</span>{project.bullets.map((bullet) => <textarea key={bullet.id} value={bullet.text} rows={3} onChange={(event) => updateProjectBullet(project.id, bullet.id, event.target.value)} />)}<button type="button" className="experience-editor__add" onClick={() => addProjectBullet(project.id)}><Icon name="plus" size={14} /> Add project bullet</button></div></div>)}</div>
-            <div className="editor-section"><div className="editor-section__heading"><span>Education</span><button type="button" aria-label="Add education" onClick={addEducation}><Icon name="plus" size={17} /></button></div>{resume.education.map((item, index) => <div className="experience-editor__fields" key={`${item.school}-${index}`}><label>Degree / course<input list="course-suggestions" value={item.degree} onChange={(event) => updateEducation(index, "degree", event.target.value)} maxLength={160} /></label><label>University / institution<input list="university-suggestions" value={item.school} onChange={(event) => updateEducation(index, "school", event.target.value)} maxLength={180} /></label><label>Dates<input value={item.dates} onChange={(event) => updateEducation(index, "dates", event.target.value)} maxLength={80} /></label></div>)}</div>
-            <div className="editor-section"><div className="editor-section__heading"><span>Certifications</span><button type="button" aria-label="Add certification" onClick={addCertification}><Icon name="plus" size={17} /></button></div>{resume.certifications.map((certification) => <div className="experience-editor__fields" key={certification.id}><label>Certification<input value={certification.name} onChange={(event) => updateCertification(certification.id, "name", event.target.value)} /></label><label>Issuer<input value={certification.issuer} onChange={(event) => updateCertification(certification.id, "issuer", event.target.value)} /></label><label>Date<input value={certification.date} onChange={(event) => updateCertification(certification.id, "date", event.target.value)} /></label><label>Credential ID<input value={certification.credentialId} onChange={(event) => updateCertification(certification.id, "credentialId", event.target.value)} /></label><label>Credential link<input value={certification.url} onChange={(event) => updateCertification(certification.id, "url", event.target.value)} placeholder="https://…" /></label></div>)}</div>
+            <div className="editor-section"><div className="editor-section__heading"><span>Experience</span><button type="button" aria-label="Add experience" onClick={addExperience}><Icon name="plus" size={17} /></button></div>{resume.experience.map((role) => <div key={role.id} className="experience-editor"><button type="button" className="experience-accordion" onClick={() => setExpandedExperienceId((current) => current === role.id ? null : role.id)}><span><b>{role.role}</b><small>{role.company} · {role.dates}</small></span><Icon name="chevron-down" size={17} /></button>{expandedExperienceId === role.id ? <div className="experience-editor__fields"><label>Role<input value={role.role} onChange={(event) => updateExperience(role.id, "role", event.target.value)} /></label><label>Company<input value={role.company} onChange={(event) => updateExperience(role.id, "company", event.target.value)} /></label><label>Dates<input value={role.dates} onChange={(event) => updateExperience(role.id, "dates", event.target.value)} /></label><label>Location<input value={role.location} onChange={(event) => updateExperience(role.id, "location", event.target.value)} /></label><span className="experience-editor__bullets">Evidence bullets</span>{role.bullets.map((bullet, index) => (
+                <div className="resume-bullet" key={bullet.id}>
+                  <textarea aria-label={"Bullet " + (index + 1)} value={bullet.text} rows={3} onChange={(event) => updateBullet(role.id, bullet.id, event.target.value)} />
+                  {removeButton("bullet", (index + 1) + ". " + bullet.text.slice(0, 70), current => ({
+                    ...current, experience: current.experience.map(entry => entry.id === role.id
+                      ? { ...entry, bullets: entry.bullets.filter(point => point.id !== bullet.id) } : entry),
+                  }))}
+                </div>
+              ))}<button type="button" className="experience-editor__add" onClick={() => addBullet(role.id)}><Icon name="plus" size={14} /> Add evidence bullet</button>
+              {removeButton("experience", role.role + " at " + role.company, current => ({
+                ...current, experience: current.experience.filter(entry => entry.id !== role.id),
+              }))}</div> : null}</div>)}</div>
+            <div className="editor-section"><div className="editor-section__heading"><span>Skills & proof</span><button type="button" aria-label="Add skill" onClick={addSkill}><Icon name="plus" size={17} /></button></div><div className="skill-cloud">{resume.skills.map((skill, index) => (
+              <span key={skill}>{skill}{removeButton("skill", skill, current => ({
+                ...current, skills: current.skills.filter((_, position) => position !== index),
+              }))}</span>
+            ))}</div><div className="skill-add"><input list="skill-suggestions" value={newSkill} onChange={(event) => setNewSkill(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); addSkill(); } }} placeholder="Add a confirmed skill" maxLength={80} /><button type="button" onClick={addSkill}>Add</button></div></div>
+            <div className="editor-section"><div className="editor-section__heading"><span>Projects</span><button type="button" aria-label="Add project" onClick={addProject}><Icon name="plus" size={17} /></button></div>{resume.projects.map((project) => <div className="experience-editor" key={project.id}><div className="experience-editor__fields"><label>Project name<input value={project.name} onChange={(event) => updateProject(project.id, "name", event.target.value)} /></label><label>Dates<input value={project.dates} onChange={(event) => updateProject(project.id, "dates", event.target.value)} /></label><label>Link<input value={project.link} onChange={(event) => updateProject(project.id, "link", event.target.value)} placeholder="https://…" /></label><label style={{ gridColumn: "1 / -1" }}>Description
+                  <textarea rows={6} value={project.description} placeholder="Paste a paragraph or list to create bullet points."
+                    onPaste={(event) => {
+                      const pasted = event.clipboardData.getData("text/plain");
+                      if (!pasted.trim()) return;
+                      event.preventDefault();
+                      const field = event.currentTarget;
+                      updateProject(project.id, "description", pasteProjectDescription(field.value, field.selectionStart, field.selectionEnd, pasted));
+                    }}
+                    onChange={(event) => updateProject(project.id, "description", event.target.value)} />
+                </label><span className="experience-editor__bullets">Verified project evidence</span>{project.bullets.map((bullet, index) => (
+                <div className="resume-bullet" key={bullet.id}>
+                  <textarea aria-label={"Bullet " + (index + 1)} value={bullet.text} rows={3} onChange={(event) => updateProjectBullet(project.id, bullet.id, event.target.value)} />
+                  {removeButton("bullet", (index + 1) + ". " + bullet.text.slice(0, 70), current => ({
+                    ...current, projects: current.projects.map(entry => entry.id === project.id
+                      ? { ...entry, bullets: entry.bullets.filter(point => point.id !== bullet.id) } : entry),
+                  }))}
+                </div>
+              ))}<button type="button" className="experience-editor__add" onClick={() => addProjectBullet(project.id)}><Icon name="plus" size={14} /> Add project bullet</button>
+              {removeButton("project", project.name, current => ({
+                ...current, projects: current.projects.filter(entry => entry.id !== project.id),
+              }))}</div></div>)}</div>
+            <div className="editor-section"><div className="editor-section__heading"><span>Education</span><button type="button" aria-label="Add education" onClick={addEducation}><Icon name="plus" size={17} /></button></div>{resume.education.map((item, index) => <div className="experience-editor__fields" key={index}><label>Degree / course<input list="course-suggestions" value={item.degree} onChange={(event) => updateEducation(index, "degree", event.target.value)} maxLength={160} /></label><label>University / institution<input list="university-suggestions" value={item.school} onChange={(event) => updateEducation(index, "school", event.target.value)} maxLength={180} /></label><label>Dates<input value={item.dates} onChange={(event) => updateEducation(index, "dates", event.target.value)} maxLength={80} /></label>
+              {removeButton("education", item.degree + " at " + item.school, current => ({
+                ...current, education: current.education.filter((_, position) => position !== index),
+              }))}</div>)}</div>
+            <div className="editor-section"><div className="editor-section__heading"><span>Certifications</span><button type="button" aria-label="Add certification" onClick={addCertification}><Icon name="plus" size={17} /></button></div>{resume.certifications.map((certification) => <div className="experience-editor__fields" key={certification.id}><label>Certification<input value={certification.name} onChange={(event) => updateCertification(certification.id, "name", event.target.value)} /></label><label>Issuer<input value={certification.issuer} onChange={(event) => updateCertification(certification.id, "issuer", event.target.value)} /></label><label>Date<input value={certification.date} onChange={(event) => updateCertification(certification.id, "date", event.target.value)} /></label><label>Credential ID<input value={certification.credentialId} onChange={(event) => updateCertification(certification.id, "credentialId", event.target.value)} /></label><label>Credential link<input value={certification.url} onChange={(event) => updateCertification(certification.id, "url", event.target.value)} placeholder="https://…" /></label>
+              {removeButton("certification", certification.name, current => ({
+                ...current, certifications: current.certifications.filter(entry => entry.id !== certification.id),
+              }))}</div>)}</div>
             <datalist id="address-suggestions">{addressSuggestions.map((suggestion) => <option value={suggestion} key={suggestion} />)}</datalist>
             <datalist id="skill-suggestions">{skillSuggestions.map((suggestion) => <option value={suggestion} key={suggestion} />)}</datalist>
             <datalist id="university-suggestions">{universitySuggestions.map((suggestion) => <option value={suggestion} key={suggestion} />)}</datalist>
@@ -783,7 +845,7 @@ export function ResumeStudio({ initialWorkspace, initialProfileContact, initialT
 
         <article className="resume-stage">
           <div className="resume-stage__bar"><span><i className="live-dot" /> Live ATS-safe preview</span><button onClick={() => setTab(tab === "resume" ? "job" : "resume")}>{tab === "resume" ? "Edit target role" : "Edit resume"}</button></div>
-          <div className={`resume-paper resume-paper--${resume.templateId || "clarity"}`} id="resume-export"><header className="resume-paper__header"><div><h2>{resume.name}</h2><p>{resume.title}</p></div><address>{[resume.email, resume.phone, resume.location, resume.linkedin, resume.github, resume.website].filter(Boolean).map((item) => <span key={item}>{item}<br /></span>)}</address></header><div className="resume-paper__rule" />{resume.sectionOrder.map(previewSection)}</div>
+          <ResumePdfPreview snapshot={resumeSnapshot} onePage={onePage} />
         </article>
 
         <aside className="diagnostics-panel">
