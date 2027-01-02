@@ -2,18 +2,8 @@ import { neon } from "@neondatabase/serverless";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-function loadLocalEnvironment() {
-  if (!existsSync(".env")) return;
-  for (const line of readFileSync(".env", "utf8").split(/\r?\n/)) {
-    const match = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
-    if (!match || line.trimStart().startsWith("#") || process.env[match[1]] !== undefined) continue;
-    process.env[match[1]] = match[2].replace(/^['"]|['"]$/g, "");
-  }
-}
-
-loadLocalEnvironment();
-
-const databaseUrl = process.env.DATABASE_URL?.trim();
+for (const path of [".env.local", ".env"]) if (existsSync(path)) process.loadEnvFile(path);
+const databaseUrl = process.env.NEON_MIGRATION_URL || process.env.DATABASE_URL;
 const schemaPath = resolve("infra/postgres/schema.sql");
 
 if (!databaseUrl) {

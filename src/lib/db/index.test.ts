@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import Database from "better-sqlite3";
 
 const temporaryPaths: string[] = [];
 const previousDatabasePath = process.env.DATABASE_PATH;
@@ -26,6 +27,40 @@ afterEach(() => {
 });
 
 describe("resume persistence invariants", () => {
+  it("resumes queued transactions after a failed BEGIN", async () => {
+    const { db } = await freshDatabase();
+    db.prepare("PRAGMA busy_timeout = 10").get();
+    const blocker = new Database(process.env.DATABASE_PATH!);
+    try {
+      blocker.exec("BEGIN IMMEDIATE");
+      await expect(db.transaction(async () => 1)).rejects.toMatchObject({ code: "SQLITE_BUSY" });
+    } finally {
+      blocker.close();
+    }
+    expect(await db.transaction(async () => 2)).toBe(2);
+  }, 3000);
+
+  it("isolates independent reads and writes from a rollback", async () => {
+    const { db } = await freshDatabase();
+    await db.run("CREATE TABLE probe (id INTEGER)");
+    const started = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const failed = db.transaction(async tx => {
+      await tx.run("INSERT INTO probe VALUES (1)");
+      started.resolve();
+      await resume.promise;
+      throw new Error("cancelled");
+    });
+    await started.promise;
+    const read = db.all("SELECT * FROM probe");
+    const write = db.run("INSERT INTO probe VALUES (2)");
+    resume.resolve();
+    await expect(failed).rejects.toThrow("cancelled");
+    await write;
+    expect(await read).toEqual([]);
+    expect(await db.all("SELECT * FROM probe")).toEqual([{ id: 2 }]);
+  });
+
   it("allows exactly one master resume for an account", async () => {
     const { db } = await freshDatabase();
     const timestamp = new Date().toISOString();
