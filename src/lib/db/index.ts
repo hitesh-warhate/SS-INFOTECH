@@ -1,4 +1,5 @@
 import Database from "better-sqlite3";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { Pool, neonConfig } from "@neondatabase/serverless";
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -294,43 +295,62 @@ function postgresQuery(query: string) {
 
 class SqliteDatabaseClient implements DatabaseClient {
   readonly dialect = "sqlite" as const;
-  private transactionTail: Promise<void> = Promise.resolve();
+  private tail: Promise<void> = Promise.resolve();
+  private readonly scope = new AsyncLocalStorage<symbol>();
+  private owner?: symbol;
 
   constructor(private readonly database: Database.Database) {}
+
+  // A single SQLite handle shares transaction state across all requests.
+  // Only work inside the current transaction can bypass the queue.
+  private async exclusive<T>(work: () => T | Promise<T>): Promise<T> {
+    if (this.owner && this.scope.getStore() === this.owner) return work();
+    const previous = this.tail;
+    let release!: () => void;
+    this.tail = new Promise<void>(resolve => { release = resolve; });
+    await previous;
+    try {
+      return await work();
+    } finally {
+      release();
+    }
+  }
 
   prepare(query: string): SQLiteCompatibleStatement {
     return this.database.prepare(query) as unknown as SQLiteCompatibleStatement;
   }
 
   async get<T>(query: string, values: SqlValue[] = []) {
-    return this.database.prepare(query).get(...databaseValues(values)) as T | undefined;
+    return this.exclusive(() => this.database.prepare(query).get(...databaseValues(values)) as T | undefined);
   }
 
   async all<T>(query: string, values: SqlValue[] = []) {
-    return this.database.prepare(query).all(...databaseValues(values)) as T[];
+    return this.exclusive(() => this.database.prepare(query).all(...databaseValues(values)) as T[]);
   }
 
   async run(query: string, values: SqlValue[] = []) {
-    const result = this.database.prepare(query).run(...databaseValues(values));
-    return { changes: result.changes };
+    return this.exclusive(() => {
+      const result = this.database.prepare(query).run(...databaseValues(values));
+      return { changes: result.changes };
+    });
   }
 
-  async transaction<T>(work: (transaction: DatabaseClient) => Promise<T>) {
-    const previous = this.transactionTail;
-    let release: (() => void) | undefined;
-    this.transactionTail = new Promise<void>((resolve) => { release = resolve; });
-    await previous;
-    this.database.exec("BEGIN IMMEDIATE");
-    try {
-      const result = await work(this);
-      this.database.exec("COMMIT");
-      return result;
-    } catch (error) {
-      this.database.exec("ROLLBACK");
-      throw error;
-    } finally {
-      release?.();
-    }
+  async transaction<T>(work: (transaction: DatabaseClient) => Promise<T>): Promise<T> {
+    return this.exclusive(async () => {
+      if (this.owner) return work(this);
+      this.database.exec("BEGIN IMMEDIATE");
+      this.owner = Symbol();
+      try {
+        const result = await this.scope.run(this.owner, () => work(this));
+        this.database.exec("COMMIT");
+        return result;
+      } catch (error) {
+        if (this.database.inTransaction) this.database.exec("ROLLBACK");
+        throw error;
+      } finally {
+        this.owner = undefined;
+      }
+    });
   }
 }
 
@@ -354,7 +374,10 @@ class PostgresDatabaseClient implements DatabaseClient {
             [assessment.id, assessment.title, assessment.competency, assessment.durationMinutes, createdAt],
           );
         }
-      })();
+      })().catch(error => {
+        this.readyPromise = undefined;
+        throw error;
+      });
     }
     return this.readyPromise;
   }
@@ -399,16 +422,21 @@ class PostgresDatabaseClient implements DatabaseClient {
       },
       transaction: async <Result>(nestedWork: (nestedTransaction: DatabaseClient) => Promise<Result>) => nestedWork(transaction),
     };
+    let discard = false;
     try {
       await client.query("BEGIN");
       const result = await work(transaction);
       await client.query("COMMIT");
       return result;
     } catch (error) {
-      await client.query("ROLLBACK");
+      try {
+        await client.query("ROLLBACK");
+      } catch {
+        discard = true;
+      }
       throw error;
     } finally {
-      client.release();
+      client.release(discard);
     }
   }
 }
@@ -421,8 +449,13 @@ function createDatabaseClient(): DatabaseClient {
     return new SqliteDatabaseClient(sqlite);
   }
   if (!configuredDatabaseUrl) throw new Error("DATABASE_URL is required when DATABASE_DRIVER=postgres.");
-  const pool = globalForDatabase.getResumePostgresPool || new Pool({ connectionString: configuredDatabaseUrl, max: 1 });
-  globalForDatabase.getResumePostgresPool = pool;
+  const pool = globalForDatabase.getResumePostgresPool || new Pool({
+    connectionString: configuredDatabaseUrl, max: 1, connectionTimeoutMillis: 10000,
+  });
+  if (!globalForDatabase.getResumePostgresPool) {
+    pool.on("error", () => console.error("Idle PostgreSQL connection lost."));
+    if (process.env.NODE_ENV !== "test") globalForDatabase.getResumePostgresPool = pool;
+  }
   return new PostgresDatabaseClient(pool);
 }
 
