@@ -68,7 +68,7 @@ The runtime has one asynchronous repository layer. It uses SQLite when no `DATAB
 
        npm run db:import:sqlite
 
-   Existing matching rows are preserved. The older `scripts/export-sqlite-to-postgres.mjs` remains available when using a local `psql` workflow.
+   For a new Neon project, keep the app on SQLite while preparing the transfer. Set `NEON_MIGRATION_URL` in the ignored `.env.local` file to the pooled connection URL for an empty database. Pause all writers before the final backup and import. The import command applies the schema and checks every table in one transaction. Identical rows are accepted. Extra or conflicting destination rows abort the import. Only after verification, rename `NEON_MIGRATION_URL` to `DATABASE_URL`, remove any SQLite driver override, and restart the server. Keep the SQLite backup. Do not switch back after new writes without reconciling the data.
 4. Deploy with `DATABASE_URL` set. The `/api/health` response reports `databaseDriver: "postgres"` when the app is using persistent Postgres.
 
 Neon’s free allowance and Vercel Hobby limits can change, and a hobby deployment is appropriate for a personal/portfolio launch rather than a contractual production SLA. The application has no paid database, worker, or AI fallback.
