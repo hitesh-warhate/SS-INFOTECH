@@ -9,7 +9,7 @@ const nextConfig: NextConfig = {
   // Retain recently visited workspaces during local multi-role testing.
   onDemandEntries: { maxInactiveAge: 300_000, pagesBufferLength: 12 },
   poweredByHeader: false,
-  serverExternalPackages: ["better-sqlite3"],
+  serverExternalPackages: ["better-sqlite3", "@neondatabase/serverless", "ws"],
   turbopack: {
     root: process.cwd(),
   },
